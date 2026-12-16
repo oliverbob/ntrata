@@ -9,7 +9,9 @@ Image generation (optional, when the config has an "images" section): POST /v1/i
 plus seed and steps) runs stable-diffusion.cpp's sd-cli for Qwen-Image-2.1-Turbo, one job at a time on the GPU the
 text engine uses (serve/images.py).
 Tools from MCP servers (serve/mcp.py, `"mcp_servers"` in the config or --mcp-config) are offered only to requests that
-ask for them with `"strata_mcp": true` - the web app does; other clients see exactly the API they always saw.
+ask for them with `"strata_mcp": true` - the web app does; other clients see exactly the API they always saw. The
+built-in agent tools (serve/workspace_tools.py, `--agent-workspace`, on by default rooted at the start directory)
+ride the same opt-in and loop; /health's `agent` field tells an agent UI they are there.
 Images (optional, when the config has a "vision" entry): OpenAI image_url parts and Anthropic image blocks (base64
 data, http(s) URLs or local file paths) go through `strata-vision` (the model's mmproj file) and reach the engine as
 embeddings (`GENI`).  JPEG/PNG/BMP/GIF go straight in; WebP, TIFF, AVIF, ... (agents like omp send WebP) are
@@ -333,7 +335,8 @@ from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_EN
                             parser_for_template, anthropic_to_messages, anthropic_tools,
                             forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
                             tool_choice_of, unmark_think_literals, thinking_enabled)
-from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
+from serve.mcp import McpCancelled, McpHub, hub_from_config, resolve_image_results, settings_from  # noqa: E402
+from serve.workspace_tools import WorkspaceTools  # noqa: E402
 from serve import appendlog  # noqa: E402
 from serve.hy4_flash_pictures import Hy4FlashPictures
 from serve import runconfig  # noqa: E402
@@ -8302,11 +8305,20 @@ def make_handler(svc: Service):
                 self.end_headers()
                 self.wfile.write(body)
             elif path in ("/health", "/api/health"):
-                self._json(200, {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
-                                 "family": svc.family,
-                                 "images": svc.has_vision(), "api_key": bool(svc.api_key),
-                                 "image_generation": svc.images is not None,
-                                 "loaded": svc.loaded(), "service": "strata"})
+                health = {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
+                          "family": svc.family,
+                          "images": svc.has_vision(), "api_key": bool(svc.api_key),
+                          "image_generation": svc.images is not None,
+                          "loaded": svc.loaded(), "service": "strata"}
+                builtin = svc.mcp.builtin if svc.mcp is not None else None
+                if builtin is not None:
+                    # an agent UI recognises the built-in tools from here (transport "chat": they ride
+                    # /v1/chat/completions, not a private endpoint); "max_turns" is the name agent UIs use
+                    health["agent"] = {"transport": "chat", "workspace": builtin.workspace,
+                                       "tools": sorted(builtin.names()), "bash": builtin.bash,
+                                       "max_rounds": svc.mcp.settings["max_rounds"],
+                                       "max_turns": svc.mcp.settings["max_rounds"]}
+                self._json(200, health)
             elif path.startswith("/v1/images/files/"):
                 # response_format url: the name (32 random hex digits) is the access, as an OpenAI image URL is
                 f = svc.images.file(path[len("/v1/images/files/"):]) if svc.images is not None else None
@@ -9989,6 +10001,11 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     ap.add_argument("--mcp-config", help="a JSON file with MCP servers in Claude Desktop's format ({\"mcpServers\": "
                                          "{...}}); the web app's chat can use their tools (also \"mcp_servers\" in "
                                          "the config)")
+    ap.add_argument("--agent-workspace", metavar="DIR",
+                    help="the directory the built-in agent tools (read_file, write_file, edit_file, list_dir, bash, "
+                         "web_search, web_fetch) are confined to, offered to requests that ask for server-side tools "
+                         "(\"strata_mcp\": true); default: the directory strata was started from; \"off\" disables "
+                         "them (also STRATA_AGENT_WORKSPACE)")
     ap.add_argument("--lazy", action="store_true", help="start the API unloaded (the engine and the vision encoder start with the first request)")
     ap.add_argument("--api-monitor", action="store_true",
                     help="the API request monitor at /api-monitor: keeps the last 100 requests' prompts and answers in "
@@ -10161,6 +10178,27 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
     if a.offline and (hub is not None or cfg.get("before_load") or a.before_load):
         ap.error("--offline requires MCP servers and before_load commands to be disabled in this profile")
+    # The built-in agent tools (serve/workspace_tools.py): file, shell and web tools confined to one directory,
+    # offered to requests that ask for server-side tools ("strata_mcp": true) - the same opt-in MCP tools use.
+    # The root is --agent-workspace / STRATA_AGENT_WORKSPACE, else where strata was started; "off" disables.
+    # Not under --offline: the tools include web ones, and offline forbids the network.
+    agent_root = (a.agent_workspace or os.environ.get("STRATA_AGENT_WORKSPACE") or "").strip()
+    if agent_root.lower() == "off":
+        agent_root = ""                                  # switched off on purpose
+    elif not agent_root and not a.offline:
+        agent_root = os.getcwd()                        # on by default: the directory strata was started from
+    if agent_root:
+        if a.offline:                                   # asked for under --offline: refused, never silently webless
+            ap.error("--offline does not serve the built-in agent tools (they include web tools); "
+                     "remove --agent-workspace / STRATA_AGENT_WORKSPACE")
+        if hub is None:
+            hub = McpHub({}, settings_from(cfg))
+        try:
+            hub.attach_workspace(WorkspaceTools(agent_root))
+        except ValueError as e:
+            ap.error(str(e))
+        if "max_rounds" not in (cfg.get("mcp") or {}):
+            hub.settings["max_rounds"] = 32              # an agent task wants more rounds than one MCP call
     if a.offline:
         # The same decision, reported through the policy module so the two cannot drift: a profile
         # that permits a network source is refused here rather than on its first request.
@@ -10550,8 +10588,12 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         hub.settings["image_results"] = resolve_image_results(hub.settings, svc.has_vision())
         if hub.settings["image_results"]:
             hub.media_dir = Path(a.config).with_suffix(".tool-media") if a.config else Path.cwd() / ".tool-media"
-        print(f"[strata] starting {len(hub.servers)} MCP server{'s' * (len(hub.servers) != 1)} for the web app's "
-              f"chat: {', '.join(hub.servers)}", flush=True)
+        if hub.servers:
+            print(f"[strata] starting {len(hub.servers)} MCP server{'s' * (len(hub.servers) != 1)} for the web app's "
+                  f"chat: {', '.join(hub.servers)}", flush=True)
+        if hub.builtin is not None:
+            print(f"[strata] built-in agent tools ({len(hub.builtin.names())}) confined to "
+                  f"{hub.builtin.workspace}: requests with \"strata_mcp\": true can use them", flush=True)
         hub.start()
         atexit.register(hub.close)                      # the servers Strata started end with it
     httpd = serve(svc, host=a.host, port=a.port)

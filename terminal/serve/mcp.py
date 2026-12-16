@@ -595,8 +595,16 @@ class McpHub:
         self.media_dir = None
         self.settings = {**DEFAULTS, **(settings or {})}
         self.servers = {name: McpServer(name, cfg, self.settings) for name, cfg in servers.items()}
+        self.builtin = None          # serve/workspace_tools.py's WorkspaceTools when the server enables the
+                                     # built-in agent tools (attach_workspace); routed and called like an MCP server's
         self.threads: list[threading.Thread] = []
         self._routes: dict[str, tuple[McpServer, str]] = {}
+
+    def attach_workspace(self, tools) -> None:
+        """The built-in agent tools (serve/workspace_tools.py's WorkspaceTools).  They keep their plain names
+        (read_file, bash, ...) - a configured server's namespaced tool always wins a clash - and ride the same
+        opt-in ("strata_mcp": true), loop (run_with_mcp) and result path as an MCP server's tools."""
+        self.builtin = tools
 
     def start(self, wait: bool = False):
         """Start every server on its own thread (npx may download a package first: that must not delay the chat)."""
@@ -615,7 +623,8 @@ class McpHub:
 
     def routes(self) -> dict[str, tuple[McpServer, str]]:
         """tool name the model sees -> (server, the tool's own name).  A server that stopped after it was ready keeps
-        its tools here: a call starts it again."""
+        its tools here: a call starts it again.  The built-in workspace tools (attach_workspace) keep their plain
+        names; a configured server's namespaced tool always wins a clash."""
         out = {}
         for s in self.servers.values():
             if s.status not in ("ready", "stopped"):
@@ -627,6 +636,10 @@ class McpHub:
                     name = f"{name[:60]}_{n}"
                     n += 1
                 out[name] = (s, t["name"])
+        if self.builtin is not None:
+            for t in self.builtin.tools:
+                if t["name"] not in out:
+                    out[t["name"]] = (self.builtin, t["name"])
         self._routes = out
         return out
 
@@ -696,7 +709,9 @@ class McpHub:
                             "info": s.info,
                             "tools": [{"name": names.get(t["name"], t["name"]), "tool": t["name"],
                                        "description": str(t.get("description") or "")[:300]} for t in s.tools]})
-        return {"servers": servers, "tools": len(routes),
+        # the built-in agent tools are not a server and are not counted here: the web app offers server-side
+        # tools on its own only when a configured server offers some, and its chat must not change by themselves
+        return {"servers": servers, "tools": sum(1 for srv, _ in routes.values() if srv is not self.builtin),
                 "settings": {k: self.settings[k] for k in ("timeout_s", "max_result_chars", "max_rounds")}}
 
     def close(self):
