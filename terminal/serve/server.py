@@ -8277,7 +8277,21 @@ def make_handler(svc: Service):
                     self._json(200, svc.mcp.status() if svc.mcp else {"servers": [], "tools": 0})
                 return
             if path == "" or (path == "/api-monitor" and svc.api_monitor):
-                body = (ROOT / "serve" / "web" / ("monitor.html" if path else "index.html")).read_bytes()
+                page = ROOT / "serve" / "web" / ("monitor.html" if path else "index.html")
+                if not path:
+                    # STRATA_WEB_UI, or ~/.config/strata/web-ui holding a path: another self-contained page at /
+                    # (e.g. sophia web); neither set, or the file missing = the built-in page
+                    web_ui = os.environ.get("STRATA_WEB_UI", "")
+                    if not web_ui:
+                        try:
+                            web_ui = (Path.home() / ".config" / "strata" / "web-ui").read_text(encoding="utf-8").strip()
+                        except OSError:
+                            web_ui = ""
+                    if web_ui:
+                        alt = Path(web_ui).expanduser()
+                        if alt.is_file():
+                            page = alt
+                body = page.read_bytes()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 if not path:
